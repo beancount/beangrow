@@ -17,7 +17,7 @@ from beancount.core.amount import Amount
 from beancount.core.inventory import Inventory
 from beancount.core.number import ZERO
 from beancount.core.position import Position
-from scipy.optimize import fsolve
+from scipy.optimize import brentq, fsolve
 
 from beangrow.investments import AccountData, CashFlow, Cat, compute_balance_at
 
@@ -201,10 +201,59 @@ def compute_irr(
     estimated_irr = 0.2 * np.sign(np.sum(cash_flows))
 
     # Solve for the root of the NPV equation.
-    irr, *_ = fsolve(
+    irr, _, ier, _ = fsolve(
         net_present_value, x0=estimated_irr, args=(cash_flows, years), full_output=True
     )
-    return np.maximum(irr.item(), -1)
+    irr = irr.item()
+
+    # fsolve can fail or "converge" to r -> -1 for high returns over long
+    # periods: with years measured back from the end date, the NPV vanishes as
+    # r -> -1 for any cash flows. Only accept the result if it is a root of the
+    # NPV measured from the first flow (same roots, no vanishing asymptote);
+    # otherwise bracket a sign change and solve with brentq.
+    if len(cash_flows) == 0:
+        return max(irr, -1)
+    scale = max(float(np.sum(np.abs(cash_flows))), 1.0)
+    npv_at_irr = _npv_from_first_flow(irr, cash_flows, years)
+    if ier == 1 and irr > -0.9999 and abs(npv_at_irr) <= 1e-6 * scale:
+        return irr
+    root = _bracketed_irr(cash_flows, years)
+    if root is not None:
+        return root
+    return max(irr, -1)
+
+
+def _npv_from_first_flow(r: float, cash_flows: Array, years: Array) -> float:
+    """NPV with time measured from the first flow.
+
+    This is the end-date NPV times a positive factor, so it has the same roots,
+    but it does not vanish as r -> -1 and keeps the exponents small.
+    """
+    t = years - years.min()
+    with np.errstate(over="ignore", divide="ignore", invalid="ignore"):
+        return float(np.sum(cash_flows / (1.0 + r) ** t))
+
+
+def _bracketed_irr(cash_flows: Array, years: Array) -> Optional[float]:
+    """Find the IRR closest to 0 by bracketing sign changes of the NPV."""
+
+    def npv(r: float) -> float:
+        return _npv_from_first_flow(r, cash_flows, years)
+
+    grid = [-0.9999, -0.999, -0.99, -0.9, -0.75, -0.5, -0.25, 0.0, 0.25, 0.5, 1.0,
+            2.0, 5.0, 10.0, 100.0, 1e3, 1e4, 1e6, 1e9, 1e12]
+    values = [npv(r) for r in grid]
+    roots = []
+    for (a, fa), (b, fb) in zip(zip(grid, values), zip(grid[1:], values[1:])):
+        if not (np.isfinite(fa) and np.isfinite(fb)):
+            continue
+        if fa == 0.0:
+            roots.append(a)
+        elif fa * fb < 0:
+            roots.append(brentq(npv, a, b, xtol=1e-12, maxiter=200))
+    if not roots:
+        return None
+    return min(roots, key=abs)
 
 
 class Returns(typing.NamedTuple):
